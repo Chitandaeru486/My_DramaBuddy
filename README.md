@@ -29,7 +29,16 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 访问接口文档：`http://127.0.0.1:8000/docs`
 
-### 5. 运行自动化测试
+### 5. 启动 Celery Worker 与租约巡检 Beat（Windows 推荐 threads 池）
+```powershell
+# 终端 A：异步多模态 Worker
+celery -A app.workers.celery_app worker --pool=threads --concurrency=4 -l info
+
+# 终端 B：租约过期巡检 Reaper（每 30s 回收孤儿任务）
+celery -A app.workers.celery_app beat -l info
+```
+
+### 6. 运行自动化测试
 ```powershell
 pytest -v
 ```

@@ -441,3 +441,225 @@ class UsageLedger(Base):
         default=utcnow,
         nullable=False,
     )
+
+
+class BatchRun(TimestampMixin, Base):
+    __tablename__ = "batch_runs"
+    __table_args__ = (
+        Index("ix_batch_runs_user_episode", "user_id", "episode_id"),
+        Index("ix_batch_runs_status", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    trace_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    series_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("series.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    episode_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("episodes.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    run_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    workflow_mode: Mapped[str] = mapped_column(String(30), default="staged", nullable=False)
+    status: Mapped[str] = mapped_column(String(40), default="QUEUED", nullable=False)
+    current_stage: Mapped[str | None] = mapped_column(String(40), nullable=True)
+
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    budget_limit_usd: Mapped[Decimal] = mapped_column(
+        Numeric(12, 6),
+        default=Decimal("5.000000"),
+        nullable=False,
+    )
+    budget_spent_usd: Mapped[Decimal] = mapped_column(
+        Numeric(12, 6),
+        default=Decimal("0.000000"),
+        nullable=False,
+    )
+    budget_extra_approved_usd: Mapped[Decimal] = mapped_column(
+        Numeric(12, 6),
+        default=Decimal("0.000000"),
+        nullable=False,
+    )
+
+    total_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    succeeded_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    cancelled_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    config_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONBCompat,
+        default=dict,
+        nullable=False,
+    )
+    error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    tasks: Mapped[list[AsyncTask]] = relationship(
+        back_populates="batch_run",
+        cascade="all, delete-orphan",
+    )
+
+
+class AsyncTask(TimestampMixin, Base):
+    __tablename__ = "async_tasks"
+    __table_args__ = (
+        Index("ix_async_tasks_batch_stage", "batch_run_id", "stage_order"),
+        Index("ix_async_tasks_status_lease", "status", "lease_expires_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    batch_run_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("batch_runs.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    trace_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    episode_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("episodes.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    shot_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("shots.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+
+    stage_name: Mapped[str] = mapped_column(String(40), default="default", nullable=False)
+    stage_order: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    task_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(
+        String(180),
+        unique=True,
+        index=True,
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(String(30), default="QUEUED", nullable=False)
+
+    credential_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("model_credentials.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    provider: Mapped[str] = mapped_column(String(50), default="mock", nullable=False)
+    model_name: Mapped[str] = mapped_column(String(120), default="mock-default", nullable=False)
+    input_payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONBCompat,
+        default=dict,
+        nullable=False,
+    )
+
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    recovery_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_recoveries: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Lease & Fencing Token for crash-safe worker execution
+    lease_owner: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    lease_epoch: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    # Two-phase external long-job tracking (prevents double billing on crash/redelivery)
+    provider_request_id: Mapped[str | None] = mapped_column(String(180), nullable=True)
+    external_job_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    external_submitted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    poll_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_polls: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+    next_poll_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    result_candidate_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    result_render_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    result_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONBCompat,
+        default=dict,
+        nullable=False,
+    )
+    estimated_cost_usd: Mapped[Decimal] = mapped_column(
+        Numeric(12, 6),
+        default=Decimal("0.000000"),
+        nullable=False,
+    )
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    batch_run: Mapped[BatchRun] = relationship(back_populates="tasks")
+
+
+class RenderExport(TimestampMixin, Base):
+    __tablename__ = "render_exports"
+    __table_args__ = (
+        Index("ix_render_exports_user_episode", "user_id", "episode_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    series_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("series.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    episode_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("episodes.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    batch_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("batch_runs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    trace_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="queued", nullable=False)
+    storage_key: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    mime_type: Mapped[str] = mapped_column(String(120), default="video/mp4", nullable=False)
+    file_size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_sec: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    manifest_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONBCompat,
+        default=dict,
+        nullable=False,
+    )
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
