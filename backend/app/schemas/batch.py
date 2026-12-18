@@ -82,6 +82,7 @@ class BatchRunResponse(BaseModel):
     succeeded_items: int
     failed_items: int
     cancelled_items: int
+    pause_detail_json: dict[str, Any] = Field(default_factory=dict)
     error_summary: str | None
     started_at: datetime | None
     finished_at: datetime | None
@@ -92,6 +93,13 @@ class BatchRunResponse(BaseModel):
 
 class TaskRetryRequest(BaseModel):
     override_params: dict[str, Any] = Field(default_factory=dict)
+    execute_inline: bool = False
+
+
+class BatchResumeBudgetRequest(BaseModel):
+    extra_batch_budget_usd: Decimal = Field(default=Decimal("0.000000"), ge=0)
+    extra_daily_budget_usd: Decimal = Field(default=Decimal("0.000000"), ge=0)
+    extra_monthly_budget_usd: Decimal = Field(default=Decimal("0.000000"), ge=0)
     execute_inline: bool = False
 
 

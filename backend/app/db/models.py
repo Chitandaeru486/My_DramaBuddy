@@ -63,6 +63,12 @@ class BudgetPolicy(TimestampMixin, Base):
         default=Decimal("200.000000"),
         nullable=False,
     )
+    daily_extra_approved_usd: Mapped[Decimal] = mapped_column(
+        Numeric(12, 6),
+        default=Decimal("0.000000"),
+        nullable=False,
+    )
+    daily_extra_approved_date: Mapped[str | None] = mapped_column(String(10), nullable=True)
     currency: Mapped[str] = mapped_column(String(10), default="USD", nullable=False)
 
     user: Mapped[User] = relationship(back_populates="budget_policy")
@@ -503,6 +509,11 @@ class BatchRun(TimestampMixin, Base):
         default=dict,
         nullable=False,
     )
+    pause_detail_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONBCompat,
+        default=dict,
+        nullable=False,
+    )
     error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -663,3 +674,178 @@ class RenderExport(TimestampMixin, Base):
         nullable=False,
     )
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class AgentThread(TimestampMixin, Base):
+    __tablename__ = "agent_threads"
+    __table_args__ = (
+        Index("ix_agent_threads_user_episode", "user_id", "episode_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    series_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("series.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    episode_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("episodes.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    title: Mapped[str] = mapped_column(String(200), default="剧集创作副驾驶", nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="active", nullable=False)
+
+    messages: Mapped[list[AgentMessage]] = relationship(
+        back_populates="thread",
+        cascade="all, delete-orphan",
+    )
+
+
+class AgentMessage(Base):
+    __tablename__ = "agent_messages"
+    __table_args__ = (
+        Index("ix_agent_messages_thread_created", "thread_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    thread_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("agent_threads.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    trace_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    role: Mapped[str] = mapped_column(String(20), nullable=False)
+    content: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    tool_name: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    tool_args_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONBCompat,
+        default=dict,
+        nullable=False,
+    )
+    tool_result_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONBCompat,
+        default=dict,
+        nullable=False,
+    )
+    step_index: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    guardrail_event: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        nullable=False,
+    )
+
+    thread: Mapped[AgentThread] = relationship(back_populates="messages")
+
+
+class AgentChangeProposal(TimestampMixin, Base):
+    __tablename__ = "agent_change_proposals"
+    __table_args__ = (
+        Index("ix_proposals_user_episode", "user_id", "episode_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    thread_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("agent_threads.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    episode_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("episodes.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    trace_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    summary: Mapped[str] = mapped_column(String(300), nullable=False)
+    target_scope: Mapped[str] = mapped_column(String(40), nullable=False)
+    base_versions_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONBCompat,
+        default=dict,
+        nullable=False,
+    )
+    diff_payload_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONBCompat,
+        default=list,
+        nullable=False,
+    )
+    has_user_edited_overwrite: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="PENDING", nullable=False)
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rejection_reason: Mapped[str | None] = mapped_column(String(300), nullable=True)
+
+
+class ApprovalRequest(TimestampMixin, Base):
+    __tablename__ = "approval_requests"
+    __table_args__ = (
+        Index("ix_approvals_user_status", "user_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    trace_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    thread_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("agent_threads.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    episode_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("episodes.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    action_type: Mapped[str] = mapped_column(String(60), nullable=False)
+    risk_level: Mapped[str] = mapped_column(String(10), default="L2", nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    impact_summary_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONBCompat,
+        default=dict,
+        nullable=False,
+    )
+    estimated_cost_usd: Mapped[Decimal] = mapped_column(
+        Numeric(12, 6),
+        default=Decimal("0.000000"),
+        nullable=False,
+    )
+    action_payload_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONBCompat,
+        default=dict,
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(String(30), default="PENDING", nullable=False)
+    decision_note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    executed_result_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONBCompat,
+        default=dict,
+        nullable=False,
+    )

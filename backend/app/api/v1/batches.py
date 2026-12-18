@@ -16,10 +16,12 @@ from app.db.session import SessionLocal, get_db
 from app.providers.errors import ProviderError
 from app.schemas.batch import (
     AsyncTaskResponse,
+    BatchResumeBudgetRequest,
     BatchRunCreateRequest,
     BatchRunResponse,
     TaskRetryRequest,
 )
+from app.services.budget_guard import resume_paused_budget_batch
 from app.services.event_bus import EVENT_BUS
 from app.services.storage import StorageBackend
 from app.services.task_engine import (
@@ -183,6 +185,45 @@ def cancel_batch(
 ) -> BatchRunResponse:
     batch = _get_owned_batch(db, current_user, batch_id)
     updated = cancel_batch_run(db, batch=batch)
+    return _to_batch_response(db, updated)
+
+
+@router.post("/batches/{batch_id}/resume-budget", response_model=BatchRunResponse)
+def resume_budget_batch(
+    batch_id: uuid.UUID,
+    payload: BatchResumeBudgetRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    storage: StorageBackend = Depends(get_storage),
+) -> BatchRunResponse:
+    batch = _get_owned_batch(db, current_user, batch_id)
+    try:
+        updated, resumed_ids = resume_paused_budget_batch(
+            db,
+            batch=batch,
+            user_id=current_user.id,
+            extra_batch_budget_usd=payload.extra_batch_budget_usd,
+            extra_daily_budget_usd=payload.extra_daily_budget_usd,
+            extra_monthly_budget_usd=payload.extra_monthly_budget_usd,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    if resumed_ids:
+        if payload.execute_inline:
+            _drain_tasks_inline(
+                session_factory=_session_factory_from_db(db),
+                initial_task_ids=resumed_ids,
+                storage=storage,
+            )
+            db.expire_all()
+            updated = _get_owned_batch(db, current_user, batch.id)
+        else:
+            dispatch_task_ids(resumed_ids)
+
     return _to_batch_response(db, updated)
 
 

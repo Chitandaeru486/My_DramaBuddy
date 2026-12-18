@@ -30,6 +30,11 @@ from app.db.models import (
 )
 from app.providers.errors import ProviderError
 from app.providers.registry import build_provider_adapter, resolve_user_credential
+from app.services.budget_guard import (
+    check_two_tier_budget,
+    estimate_task_unit_cost,
+    pause_batch_for_budget_exceeded,
+)
 from app.services.episode_memory import build_episode_continuity_context
 from app.services.event_bus import EVENT_BUS
 from app.services.ffmpeg_renderer import (
@@ -1032,6 +1037,38 @@ def execute_async_task_step(
                 db.commit()
                 _sync_batch_counters_and_advance(db, batch.id)
                 return TaskExecutionOutcome(task_id=task.id, status="CANCELLED")
+
+            # If sibling task already paused batch for budget, park cleanly without calling API
+            if batch.status == "PAUSED_BUDGET_EXCEEDED" and not task.external_job_id:
+                task.status = "PAUSED_BUDGET"
+                task.attempt_count = max(0, task.attempt_count - 1)
+                task.lease_owner = None
+                task.lease_expires_at = None
+                db.commit()
+                return TaskExecutionOutcome(task_id=task.id, status="PAUSED_BUDGET")
+
+            # Two-tier budget pre-check BEFORE submitting a new billable call
+            # (Already-submitted external_job_id polling is never blocked so paid outputs complete!)
+            if not task.external_job_id:
+                est_cost = estimate_task_unit_cost(db, task)
+                budget_res = check_two_tier_budget(
+                    db,
+                    user_id=task.user_id,
+                    batch=batch,
+                    estimated_cost_usd=est_cost,
+                )
+                if not budget_res.allowed:
+                    pause_batch_for_budget_exceeded(
+                        db,
+                        batch=batch,
+                        triggering_task=task,
+                        check=budget_res,
+                    )
+                    return TaskExecutionOutcome(
+                        task_id=task.id,
+                        status="PAUSED_BUDGET",
+                        skipped_reason=budget_res.message,
+                    )
 
             # Mark batch running if still QUEUED
             if batch.status == "QUEUED":
