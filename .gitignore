@@ -25,6 +25,8 @@ backend/data/
 frontend/node_modules/
 frontend/.next/
 frontend/out/
+frontend/next-env.d.ts
+*.tsbuildinfo
 
 # IDE & OS
 .vscode/

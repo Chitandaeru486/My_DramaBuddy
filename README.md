@@ -38,7 +38,23 @@ celery -A app.workers.celery_app worker --pool=threads --concurrency=4 -l info
 celery -A app.workers.celery_app beat -l info
 ```
 
-### 6. 运行自动化测试
+### 6. 启动 Next.js 混合工作台前端
 ```powershell
+cd frontend
+Copy-Item .env.local.example .env.local
+pnpm install
+pnpm dev
+```
+访问混合工作台：`http://127.0.0.1:3000`
+
+### 7. 运行自动化测试与前端类型/构建检查
+```powershell
+# 后端全量测试（Phase 1–3）
+cd backend
 pytest -v
+
+# 前端类型检查与生产构建
+cd ..\frontend
+pnpm lint
+pnpm build
 ```
