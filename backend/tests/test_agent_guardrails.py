@@ -292,3 +292,195 @@ def test_agent_four_anti_loop_guardrails_and_sse_streaming(
     assert any(m["guardrail_event"] == "LOOP_DETECTED" for m in msgs)
     assert any(m["guardrail_event"] == "CONSECUTIVE_ERROR_STOP" for m in msgs)
     assert any(m["guardrail_event"] == "MAX_STEPS_REACHED" for m in msgs)
+
+
+def test_deepseek_openai_compat_parallel_tool_calls_create_shots_and_error_handling(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    import json
+
+    import httpx
+
+    from app.agent.orchestrator import OpenAICompatAgentPlanner
+    from app.db.models import ModelCredential
+
+    headers, _ = register_and_get_headers(client, email="deepseek@example.com", username="ds")
+    _, ep, _ = _create_episode_context(client, headers)
+    thread = client.post(f"/api/v1/episodes/{ep['id']}/agent/threads", headers=headers).json()
+
+    cred = client.post(
+        "/api/v1/credentials",
+        headers=headers,
+        json={
+            "name": "DeepSeek Text",
+            "provider": "openai_compat",
+            "capability": "text",
+            "model_name": "deepseek-chat",
+            "base_url": "https://api.deepseek.com",
+            "api_key": "sk-deepseek-test-key-1234",
+            "is_default": True,
+        },
+    ).json()
+
+    seen_requests: list[dict] = []
+
+    def _deepseek_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_requests.append(body)
+        step = len(seen_requests)
+
+        if step == 1:
+            # Step 1: DeepSeek emits 2 parallel tool calls (just like live production!)
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_ds_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "get_episode_overview",
+                                            "arguments": "{}",
+                                        },
+                                    },
+                                    {
+                                        "id": "call_ds_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "list_episode_shots",
+                                            "arguments": "{}",
+                                        },
+                                    },
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 40},
+                },
+            )
+
+        if step == 2:
+            # Verify STRICT DeepSeek/OpenAI tool-call history: NO consecutive assistant messages!
+            msgs = body["messages"]
+            roles = [m["role"] for m in msgs]
+            assert roles == ["system", "user", "assistant", "tool", "tool"], roles
+            assert msgs[3]["tool_call_id"] == "call_ds_1"
+            assert msgs[4]["tool_call_id"] == "call_ds_2"
+
+            new_shots_args = json.dumps(
+                {
+                    "summary": "新增2个神人反转剧情分镜",
+                    "shots": [
+                        {
+                            "title": "反转登场",
+                            "narration_or_dialogue": "原来老板竟是我自己！",
+                            "visual_prompt": "anime shock close-up",
+                            "motion_mode": "i2v",
+                            "duration_sec": 3.0,
+                        },
+                        {
+                            "title": "全场石化",
+                            "narration_or_dialogue": "众人下巴掉在地上。",
+                            "visual_prompt": "comedic anime freeze",
+                            "motion_mode": "ken_burns_2_5d",
+                            "duration_sec": 2.5,
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_ds_3",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "propose_create_shots",
+                                            "arguments": new_shots_args,
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 220, "completion_tokens": 90},
+                },
+            )
+
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "已为你生成 2 个新增分镜的 Diff 预览卡片，请点击应用写入。",
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 300, "completion_tokens": 30},
+            },
+        )
+
+    with db_session_factory() as db:
+        t_row = db.get(AgentThread, uuid.UUID(thread["id"]))
+        ep_row = db.get(Episode, uuid.UUID(ep["id"]))
+        c_row = db.get(ModelCredential, uuid.UUID(cred["id"]))
+        assert t_row and ep_row and c_row
+
+        with httpx.Client(transport=httpx.MockTransport(_deepseek_handler)) as mock_http:
+            planner = OpenAICompatAgentPlanner(credential=c_row, http_client=mock_http)
+            res = run_agent_turn(
+                db,
+                thread=t_row,
+                episode=ep_row,
+                user_input="创建神人剧情分镜",
+                planner_override=planner,
+            )
+
+        assert res.guardrail_triggered is None
+        assert len(res.created_proposal_ids) == 1
+        assert "Diff 预览卡片" in res.assistant_message
+
+    # Apply the new-shots proposal and verify live shots count increased from 3 -> 5
+    prop_id = res.created_proposal_ids[0]
+    apply_resp = client.post(f"/api/v1/proposals/{prop_id}/apply", headers=headers)
+    assert apply_resp.status_code == 200, apply_resp.text
+    shots_after = client.get(f"/api/v1/episodes/{ep['id']}/shots", headers=headers).json()
+    assert len(shots_after) == 5
+    assert shots_after[-2]["title"] == "反转登场"
+    assert shots_after[-1]["title"] == "全场石化"
+
+    # Verify upstream HTTP 400 surfaces cleanly instead of crashing HTTP 500
+    def _error_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"message": "Model Not Exist: bad-model"}})
+
+    with db_session_factory() as db:
+        t_row = db.get(AgentThread, uuid.UUID(thread["id"]))
+        ep_row = db.get(Episode, uuid.UUID(ep["id"]))
+        c_row = db.get(ModelCredential, uuid.UUID(cred["id"]))
+        assert t_row and ep_row and c_row
+        with httpx.Client(transport=httpx.MockTransport(_error_handler)) as mock_http:
+            planner = OpenAICompatAgentPlanner(credential=c_row, http_client=mock_http)
+            err_res = run_agent_turn(
+                db,
+                thread=t_row,
+                episode=ep_row,
+                user_input="测试报错提示",
+                planner_override=planner,
+            )
+        assert err_res.guardrail_triggered == "LLM_PROVIDER_ERROR"
+        assert "Model Not Exist" in err_res.assistant_message

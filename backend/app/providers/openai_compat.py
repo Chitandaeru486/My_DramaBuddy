@@ -29,7 +29,11 @@ class OpenAICompatProviderAdapter(ProviderAdapter):
         http_client: httpx.Client | None = None,
     ) -> None:
         super().__init__(ctx)
-        self._base_url = (ctx.base_url or "https://api.openai.com/v1").rstrip("/")
+        raw_base = (ctx.base_url or "https://api.openai.com/v1").strip().rstrip("/")
+        for suffix in ("/chat/completions", "/models"):
+            if raw_base.endswith(suffix):
+                raw_base = raw_base[: -len(suffix)].rstrip("/")
+        self._base_url = raw_base
         self._http_client = http_client
 
     def _headers(self, provider_request_id: str | None = None) -> dict[str, str]:

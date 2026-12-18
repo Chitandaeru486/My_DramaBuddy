@@ -288,7 +288,7 @@ export interface DiffField {
 }
 
 export interface DiffTargetItem {
-  target_type: "shot" | "episode";
+  target_type: "shot" | "episode" | "new_shot";
   target_id: string;
   order_index?: number;
   label: string;

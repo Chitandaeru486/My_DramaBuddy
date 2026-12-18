@@ -163,6 +163,97 @@ def create_shots_diff_proposal(
     return proposal
 
 
+def create_new_shots_proposal(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    episode: Episode,
+    summary: str,
+    new_shots: list[dict[str, Any]],
+    thread_id: uuid.UUID | None = None,
+) -> AgentChangeProposal:
+    """Create an L1 Diff proposal to add brand-new shots without mutating live shots yet."""
+    if not new_shots:
+        raise ValueError("新增分镜提案至少需要包含 1 个镜头。")
+
+    existing = list(
+        db.scalars(
+            select(Shot)
+            .where(
+                Shot.episode_id == episode.id,
+                Shot.user_id == user_id,
+                Shot.deleted_at.is_(None),
+            )
+            .order_by(Shot.order_index.asc())
+        ).all()
+    )
+    next_order = (existing[-1].order_index + 1) if existing else 1
+    diff_items: list[dict[str, Any]] = []
+
+    for idx, item in enumerate(new_shots):
+        order_idx = int(item.get("order_index") or (next_order + idx))
+        title = str(item.get("title") or f"第 {order_idx} 镜")[:200]
+        dialogue = str(item.get("narration_or_dialogue") or "")
+        visual_prompt = str(item.get("visual_prompt") or "")
+        emotion = str(item.get("emotion") or "dramatic")[:60]
+        camera_movement = str(item.get("camera_movement") or "zoom_in")[:120]
+        motion_mode = str(item.get("motion_mode") or "ken_burns_2_5d")
+        if motion_mode not in ("static", "ken_burns_2_5d", "i2v"):
+            motion_mode = "ken_burns_2_5d"
+        duration_sec = float(item.get("duration_sec") or 3.5)
+        duration_sec = max(1.0, min(duration_sec, 15.0))
+
+        diff_items.append(
+            {
+                "target_type": "new_shot",
+                "target_id": f"new_shot_{idx + 1}",
+                "order_index": order_idx,
+                "label": f"[新增] 第 {order_idx} 镜 · {title}",
+                "base_version": episode.version,
+                "is_user_edited": False,
+                "fields": [
+                    {"field": "title", "before": "(新增镜头)", "after": title},
+                    {"field": "narration_or_dialogue", "before": "", "after": dialogue},
+                    {"field": "visual_prompt", "before": "", "after": visual_prompt},
+                    {"field": "emotion", "before": "", "after": emotion},
+                    {"field": "camera_movement", "before": "", "after": camera_movement},
+                    {"field": "motion_mode", "before": "", "after": motion_mode},
+                    {"field": "duration_sec", "before": 0, "after": duration_sec},
+                ],
+            }
+        )
+
+    proposal = AgentChangeProposal(
+        thread_id=thread_id,
+        user_id=user_id,
+        episode_id=episode.id,
+        trace_id=get_trace_id(),
+        summary=summary[:300],
+        target_scope="shots_create",
+        base_versions_json={f"episode:{episode.id}": episode.version},
+        diff_payload_json=diff_items,
+        has_user_edited_overwrite=False,
+        status="PENDING",
+    )
+    db.add(proposal)
+    db.commit()
+    db.refresh(proposal)
+
+    EVENT_BUS.publish(
+        user_id=str(user_id),
+        episode_id=str(episode.id),
+        event_type="proposal_created",
+        payload={
+            "proposal_id": str(proposal.id),
+            "summary": proposal.summary,
+            "target_scope": proposal.target_scope,
+            "change_count": len(diff_items),
+            "has_user_edited_overwrite": False,
+        },
+    )
+    return proposal
+
+
 def create_episode_script_diff_proposal(
     db: Session,
     *,
@@ -234,10 +325,14 @@ def apply_change_proposal(
         raise ValueError(f"当前提案状态为 {proposal.status}，无法重复应用。")
 
     conflicts: list[dict[str, Any]] = []
-    loaded_targets: list[tuple[dict[str, Any], Shot | Episode]] = []
+    loaded_targets: list[tuple[dict[str, Any], Shot | Episode | None]] = []
 
     for item in proposal.diff_payload_json:
         target_type = item["target_type"]
+        if target_type == "new_shot":
+            loaded_targets.append((item, None))
+            continue
+
         target_id = uuid.UUID(str(item["target_id"]))
         expected_v = int(proposal.base_versions_json.get(str(target_id), item["base_version"]))
 
@@ -300,7 +395,37 @@ def apply_change_proposal(
 
     trace_id = get_trace_id()
     for item, target in loaded_targets:
-        if isinstance(target, Shot):
+        if target is None and item.get("target_type") == "new_shot":
+            field_map = {f["field"]: f["after"] for f in item.get("fields") or []}
+            new_shot = Shot(
+                episode_id=proposal.episode_id,
+                user_id=user_id,
+                order_index=int(item.get("order_index") or 1),
+                title=str(field_map.get("title") or "新分镜")[:200],
+                narration_or_dialogue=str(field_map.get("narration_or_dialogue") or ""),
+                emotion=str(field_map.get("emotion") or "dramatic")[:60],
+                visual_prompt=str(field_map.get("visual_prompt") or ""),
+                camera_movement=str(field_map.get("camera_movement") or "zoom_in")[:120],
+                motion_mode=str(field_map.get("motion_mode") or "ken_burns_2_5d"),
+                duration_sec=float(field_map.get("duration_sec") or 3.5),
+                is_user_edited=False,
+                version=1,
+            )
+            db.add(new_shot)
+            db.flush()
+            db.add(
+                DraftRevision(
+                    user_id=user_id,
+                    target_type="shot",
+                    target_id=new_shot.id,
+                    version_number=1,
+                    snapshot_json=_shot_snapshot(new_shot),
+                    change_summary=f"应用 Agent 新增分镜提案：{proposal.summary}",
+                    change_source="agent_proposal",
+                    trace_id=trace_id,
+                )
+            )
+        elif isinstance(target, Shot):
             for f in item["fields"]:
                 if f["field"] in ALLOWED_SHOT_DIFF_FIELDS:
                     setattr(target, f["field"], f["after"])

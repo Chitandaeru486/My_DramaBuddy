@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 import json
+import queue
+import threading
 import uuid
 from collections.abc import Iterator
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.agent.orchestrator import AgentGuardrailConfig, run_agent_turn
 from app.api.deps import get_current_user
+from app.core.trace import get_trace_id, set_trace_id
 from app.db.models import AgentMessage, AgentThread, Episode, User
-from app.db.session import get_db
+from app.db.session import SessionLocal, get_db
 from app.schemas.agent import (
     AgentChatRequest,
     AgentChatResponse,
@@ -151,17 +154,44 @@ def agent_chat_stream(
         max_consecutive_tool_errors=payload.max_consecutive_tool_errors,
         turn_timeout_sec=payload.turn_timeout_sec,
     )
-    result = run_agent_turn(
-        db,
-        thread=thread,
-        episode=episode,
-        user_input=payload.message,
-        credential_id=payload.credential_id,
-        guardrails=guardrails,
+    trace_id = get_trace_id()
+    bind = db.get_bind()
+    factory = (
+        sessionmaker(bind=bind, autoflush=False, autocommit=False, expire_on_commit=False)
+        if bind is not None
+        else SessionLocal
     )
+    evt_queue: queue.Queue[dict | None] = queue.Queue()
+    target_thread_id = thread.id
+    target_episode_id = episode.id
+
+    def _worker() -> None:
+        set_trace_id(trace_id)
+        try:
+            with factory() as worker_db:
+                t_row = worker_db.get(AgentThread, target_thread_id)
+                e_row = worker_db.get(Episode, target_episode_id)
+                if t_row is None or e_row is None:
+                    return
+                run_agent_turn(
+                    worker_db,
+                    thread=t_row,
+                    episode=e_row,
+                    user_input=payload.message,
+                    credential_id=payload.credential_id,
+                    guardrails=guardrails,
+                    on_event=evt_queue.put,
+                )
+        finally:
+            evt_queue.put(None)
+
+    threading.Thread(target=_worker, daemon=True).start()
 
     def _event_stream() -> Iterator[str]:
-        for evt in result.stream_events:
+        while True:
+            evt = evt_queue.get()
+            if evt is None:
+                break
             name = evt["event"]
             body = json.dumps(evt["data"], ensure_ascii=False)
             yield f"event: {name}\ndata: {body}\n\n"

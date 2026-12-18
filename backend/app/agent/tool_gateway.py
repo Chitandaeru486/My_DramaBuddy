@@ -18,6 +18,7 @@ from app.services.policy_engine import (
 )
 from app.services.proposal_service import (
     create_episode_script_diff_proposal,
+    create_new_shots_proposal,
     create_shots_diff_proposal,
 )
 
@@ -65,6 +66,43 @@ OPENAI_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "name": "get_usage_summary",
             "description": "查询当前用户近期调用费用和两级预算上限配置（L0只读）",
             "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "propose_create_shots",
+            "description": (
+                "根据用户创意或剧本，批量规划并生成【新增分镜】的变更预览 Diff 提案（L1），"
+                "用户点击应用后即可一键写入分镜表。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string"},
+                    "shots": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "order_index": {"type": "integer"},
+                                "title": {"type": "string"},
+                                "narration_or_dialogue": {"type": "string"},
+                                "visual_prompt": {"type": "string"},
+                                "emotion": {"type": "string"},
+                                "camera_movement": {"type": "string"},
+                                "motion_mode": {
+                                    "type": "string",
+                                    "enum": ["static", "ken_burns_2_5d", "i2v"],
+                                },
+                                "duration_sec": {"type": "number"},
+                            },
+                            "required": ["title", "narration_or_dialogue", "visual_prompt"],
+                        },
+                    },
+                },
+                "required": ["summary", "shots"],
+            },
         },
     },
     {
@@ -193,6 +231,8 @@ class ToolGateway:
                 return self._get_continuity_context()
             if tool_name == "get_usage_summary":
                 return self._get_usage_summary()
+            if tool_name == "propose_create_shots":
+                return self._propose_create_shots(args)
             if tool_name == "propose_shots_diff":
                 return self._propose_shots_diff(args)
             if tool_name == "propose_episode_script_diff":
@@ -319,6 +359,31 @@ class ToolGateway:
                 ),
                 "daily_limit_usd": str(policy.daily_limit_usd) if policy else "20.000000",
                 "monthly_limit_usd": str(policy.monthly_limit_usd) if policy else "200.000000",
+            },
+        )
+
+    def _propose_create_shots(self, args: dict[str, Any]) -> ToolCallOutcome:
+        summary = str(args.get("summary") or "Agent 新增分镜提案")
+        shots = list(args.get("shots") or [])
+        proposal = create_new_shots_proposal(
+            self.db,
+            user_id=self.user_id,
+            episode=self.episode,
+            summary=summary,
+            new_shots=shots,
+            thread_id=self.thread_id,
+        )
+        return ToolCallOutcome(
+            ok=True,
+            tool_name="propose_create_shots",
+            risk_level="L1",
+            created_proposal_id=str(proposal.id),
+            data={
+                "status": "PROPOSAL_CREATED",
+                "proposal_id": str(proposal.id),
+                "summary": proposal.summary,
+                "change_count": len(proposal.diff_payload_json),
+                "diff_preview": proposal.diff_payload_json,
             },
         )
 
